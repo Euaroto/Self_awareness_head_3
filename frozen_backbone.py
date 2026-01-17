@@ -240,23 +240,44 @@ class FrozenBackboneExtractor:
     @torch.no_grad()
     def extract_hidden_states_with_forward(
         self,
+        full_sequences: List[str],
         prompts: List[str],
     ) -> torch.Tensor:
         """使用forward方法提取hidden states（训练时使用，更快）。
         
         流程：
-        1. 自回归生成answer tokens（不提取hidden states，只生成）
-        2. 一次性forward完整序列，提取所有answer tokens的hidden states
-        3. Mean pooling聚合为单个向量
+        1. Tokenize完整序列（question + greedy_answer）
+        2. 计算question部分的长度
+        3. 一次性forward完整序列，提取answer tokens的hidden states
+        4. Mean pooling聚合为单个向量
+        
+        注意：不需要自回归生成，因为答案已经在数据中（greedy_answer）。
         
         Args:
-            prompts: Prompt列表
+            full_sequences: 完整序列列表（question + greedy_answer）
+            prompts: Question部分列表（用于计算question长度）
             
         Returns:
             hidden_states: [batch_size, hidden_dim] - answer tokens的mean pooled hidden states
         """
-        # Tokenize
-        inputs = self.tokenizer(
+        # 开始总时间统计
+        total_start_time = time.time()
+        extraction_start_time = time.time()
+        
+        # Tokenize完整序列
+        full_inputs = self.tokenizer(
+            full_sequences,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=2048
+        ).to(self.device)
+        
+        full_input_ids = full_inputs['input_ids']
+        full_attention_mask = full_inputs['attention_mask']
+        
+        # Tokenize question部分（用于计算question长度）
+        prompt_inputs = self.tokenizer(
             prompts,
             return_tensors="pt",
             padding=True,
@@ -264,91 +285,14 @@ class FrozenBackboneExtractor:
             max_length=2048
         ).to(self.device)
         
-        input_ids = inputs['input_ids']
-        attention_mask = inputs['attention_mask']
-        prompt_lengths = attention_mask.sum(dim=1).cpu().numpy()
-        batch_size = input_ids.shape[0]
-        
-        # 开始总时间统计
-        total_start_time = time.time()
-        
-        # 步骤1：自回归生成answer tokens（不提取hidden states，只生成）
-        generation_start_time = time.time()
-        
-        # 首先forward prompt，获取past_key_values
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            output_hidden_states=False,  # 生成阶段不需要hidden states
-            return_dict=True,
-            use_cache=True,  # 使用KV cache加速
-        )
-        
-        # 获取past_key_values用于后续生成
-        past_key_values = outputs.past_key_values
-        
-        # 获取下一个token（从prompt的最后一个token预测）
-        logits = outputs.logits[:, -1, :]  # [batch, vocab_size]
-        next_tokens = logits.argmax(dim=-1).unsqueeze(1)  # [batch, 1]
-        
-        # 存储生成的answer tokens
-        generated_tokens = [next_tokens.clone()]
-        
-        # 检查是否所有样本都生成了EOS
-        eos_mask = (next_tokens == self.tokenizer.eos_token_id).squeeze(1)
-        finished = eos_mask.clone()
-        
-        # 自回归生成answer tokens（不提取hidden states）
-        for step in range(self.max_new_tokens):
-            # 如果所有样本都完成，提前退出
-            if finished.all():
-                break
-            
-            # Forward pass（只forward新生成的token，使用past_key_values，不输出hidden_states）
-            outputs = self.model(
-                input_ids=next_tokens,
-                attention_mask=torch.ones(batch_size, 1, device=self.device, dtype=attention_mask.dtype),
-                past_key_values=past_key_values,
-                output_hidden_states=False,  # 生成阶段不需要hidden states
-                return_dict=True,
-                use_cache=True,
-            )
-            
-            # 更新past_key_values
-            past_key_values = outputs.past_key_values
-            
-            # 获取下一个token（greedy decoding）
-            logits = outputs.logits[:, -1, :]  # [batch, vocab_size]
-            next_tokens = logits.argmax(dim=-1).unsqueeze(1)  # [batch, 1]
-            
-            # 保存生成的token
-            generated_tokens.append(next_tokens.clone())
-            
-            # 更新完成状态
-            new_eos_mask = (next_tokens == self.tokenizer.eos_token_id).squeeze(1)
-            finished = finished | new_eos_mask
-        
-        # 记录生成时间
-        generation_time = time.time() - generation_start_time
-        
-        # 步骤2：一次性forward完整序列（prompt + answer tokens），提取hidden states
-        extraction_start_time = time.time()
-        
-        # 拼接完整序列
-        generated_ids = torch.cat(generated_tokens, dim=1)  # [batch, num_generated_tokens]
-        full_sequences = torch.cat([input_ids, generated_ids], dim=1)  # [batch, prompt_len + num_generated_tokens]
-        
-        # 创建完整的attention mask
-        full_attention_mask = torch.cat([
-            attention_mask,
-            torch.ones(batch_size, generated_ids.shape[1], device=self.device, dtype=attention_mask.dtype)
-        ], dim=1)
+        prompt_lengths = prompt_inputs['attention_mask'].sum(dim=1).cpu().numpy()
+        batch_size = full_input_ids.shape[0]
         
         # 一次性forward完整序列，提取hidden states
         outputs = self.model(
-            input_ids=full_sequences,
+            input_ids=full_input_ids,
             attention_mask=full_attention_mask,
-            output_hidden_states=True,  # 现在需要hidden states
+            output_hidden_states=True,
             return_dict=True,
         )
         
@@ -364,17 +308,18 @@ class FrozenBackboneExtractor:
         
         for i in range(batch_size):
             prompt_len = int(prompt_lengths[i])
-            total_len = full_sequences.shape[1]
-            answer_len = total_len - prompt_len
+            # 使用attention_mask获取实际的有效长度（排除padding）
+            actual_total_len = int(full_attention_mask[i].sum().item())
+            answer_len = actual_total_len - prompt_len
             
             if answer_len > 0:
-                # 提取answer tokens的hidden states
-                answer_hidden = layer_hidden[i, prompt_len:total_len, :]  # [answer_len, hidden_dim]
+                # 提取answer tokens的hidden states（只提取有效部分，排除padding）
+                answer_hidden = layer_hidden[i, prompt_len:actual_total_len, :]  # [answer_len, hidden_dim]
                 
                 # Mean pooling
                 pooled = answer_hidden.mean(dim=0)  # [hidden_dim]
             else:
-                raise ValueError(f"样本{i}：没有生成任何answer token，无法提取hidden states")
+                raise ValueError(f"样本{i}：没有answer token，无法提取hidden states")
             
             pooled_hidden_list.append(pooled)
         
@@ -382,8 +327,9 @@ class FrozenBackboneExtractor:
         pooled_hidden = torch.stack(pooled_hidden_list, dim=0)  # [batch_size, hidden_dim]
         
         # 记录总时间并更新profiling统计
+        # 注意：由于不再生成，generation_time为0，只有extraction_time
         total_time = time.time() - total_start_time
-        self.profiling_stats['generation_times'].append(generation_time)
+        self.profiling_stats['generation_times'].append(0.0)  # 不再生成，时间为0
         self.profiling_stats['extraction_times'].append(extraction_time)
         self.profiling_stats['total_times'].append(total_time)
         

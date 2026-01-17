@@ -13,33 +13,39 @@
 
 - **`data_loader.py`**: 数据加载模块
   - 从JSONL文件读取数据
-  - 使用`reference/prompt.py`构建prompt
+  - 使用`prompt.py`构建prompt（question部分）
+  - **构建完整序列**：`full_sequence = question + greedy_answer`
   - 提取`y_correct`和一致性指标
 
 - **`frozen_backbone.py`**: Frozen Backbone提取器（核心模块）
   - 加载Qwen3-4B模型（float16，冻结参数）
   - 自动计算2/3层索引：`int(num_layers * 2 / 3)`
   - **核心方法**：
-    - `extract_hidden_states_with_forward()`: 训练和Epoch 0统计时使用，forward方法提取hidden states（更快）
-    - `generate()`: 测试时使用，generate方法提取hidden states
-  - 提取answer tokens的hidden states，mean pooling
+    - `extract_hidden_states_with_forward()`: **训练和Epoch 0统计时使用**，直接forward完整序列（question + greedy_answer），提取answer tokens的hidden states
+    - `generate()`: **推理/测试时使用**（可选），生成新答案并提取hidden states
+  - **关键实现**：只提取answer tokens的hidden states，使用attention_mask排除padding和question部分
 
 - **`mlp_model.py`**: MLP模型定义
   - 三层MLP结构（输入→隐藏层1→隐藏层2→输出+Sigmoid）
   - 自动计算隐藏层维度（50%和25%）
   - Xavier权重初始化
+  - **输入**：answer tokens的hidden states（mean pooled，[hidden_dim]）
 
 - **`train_confidence_mlp.py`**: 主训练脚本
-  - Epoch 0：计算normalization统计量（批处理，当前总是重新计算）
-  - 训练阶段：提取hidden states → Normalize → MLP forward → 损失计算 → Backward
+  - Epoch 0：计算normalization统计量（批处理，提取所有样本的answer tokens hidden states）
+  - 训练阶段：提取answer tokens hidden states → Normalize → MLP forward → 损失计算 → Backward
   - 仅更新MLP参数，backbone冻结
   - 完整的日志记录和模型保存
 
 - **`test_performance.py`**: 性能测试脚本
-  - 批量生成性能测试
+  - 批量提取hidden states性能测试
   - Epoch 0统计量计算性能测试
   - 结果一致性验证
   - GPU内存使用检查
+
+- **`prompt.py`**: Prompt格式化工具
+  - 使用`apply_chat_template`格式化prompt
+  - 支持不同数据集的system prompt
 
 ### 工具模块 (`utils/`)
 
@@ -58,36 +64,52 @@
 ### Hidden States提取流程
 
 **训练和Epoch 0时（`extract_hidden_states_with_forward`）**：
+
 ```
-1. Forward prompt → 获取past_key_values
-2. 自回归生成answer tokens（output_hidden_states=False，只生成）
-3. 一次性forward完整序列（prompt + answer tokens）
-4. 提取指定层（2/3位置）的hidden states
-5. 提取answer tokens部分，mean pooling → [batch, hidden_dim]
+1. 数据准备：从数据中读取question和greedy_answer
+2. 构建完整序列：full_sequence = question + greedy_answer
+3. Tokenize完整序列和question部分（用于计算question长度）
+4. 一次性forward完整序列（output_hidden_states=True）
+5. 提取指定层（2/3位置）的hidden states
+6. 使用attention_mask确定实际有效长度（排除padding）
+7. 只提取answer tokens的hidden states（从prompt_len到actual_total_len）
+8. Mean pooling聚合为单个向量 → [batch, hidden_dim]
 ```
 
-**测试时（`generate`）**：
+**关键保证**：
+- ✅ 只提取有效的answer tokens（使用attention_mask排除padding）
+- ✅ 提取的是answer部分，不是question部分（通过prompt_len定位）
+- ✅ 使用attention_mask确保准确性
+- ✅ 无需生成，直接使用数据中的greedy_answer
+
+**推理/测试时（`generate`，可选）**：
 ```
-1. 使用model.generate()生成答案（output_hidden_states=True）
+1. 使用model.generate()生成新答案（output_hidden_states=True）
 2. 从generate输出中直接提取hidden states
 3. 提取answer tokens部分，mean pooling → [batch, hidden_dim]
 ```
 
+**使用场景**：
+- 性能测试和对比（test_performance.py）
+- 推理时生成新答案（不使用数据中的greedy_answer）
+- ⚠️ 训练和Epoch 0应使用`extract_hidden_states_with_forward()`以获得更好性能
+
 ### 性能优化
 
-- **生成阶段优化**: 生成时不计算hidden states（`output_hidden_states=False`）
-- **一次性提取**: 生成完成后一次性forward完整序列提取
-- **KV Cache**: 使用past_key_values避免重复计算prompt
+- **无需生成**: 直接使用数据中的`greedy_answer`，避免自回归生成的开销
+- **单次forward**: 一次性forward完整序列提取hidden states
 - **批处理**: Epoch 0使用`stats_batch_size`，训练使用`batch_size`
+- **精确提取**: 使用attention_mask确保只提取有效answer tokens，排除padding和question部分
 - **数据类型**: Hidden states自动从float16转换为float32
 
 ### Profiling性能分析
 
 系统自动统计并输出性能分析信息，分别统计：
 
-1. **生成答案时间**: 自回归生成answer tokens的时间（不计算hidden states）
-2. **提取hidden states时间**: 一次性forward完整序列提取hidden states的时间
-3. **总时间**: 完整流程的总时间
+1. **提取hidden states时间**: 一次性forward完整序列提取hidden states的时间
+2. **总时间**: 完整流程的总时间
+
+**注意**：由于不再生成答案（直接使用数据中的`greedy_answer`），`generation_time`始终为0。
 
 **统计信息输出位置**：
 - Epoch 0结束后：输出Epoch 0阶段的profiling统计
@@ -96,14 +118,14 @@
 **统计信息包括**：
 - 平均时间/批次
 - 总时间
-- 时间占比（生成答案 vs 提取hidden states）
+- 时间占比（提取hidden states占100%，因为不再生成）
 
 **API使用**：
 ```python
 # 获取profiling统计
 profiling_stats = extractor.get_profiling_stats()
-print(f"生成答案平均时间: {profiling_stats['generation_time_mean']:.4f}秒")
 print(f"提取hidden states平均时间: {profiling_stats['extraction_time_mean']:.4f}秒")
+print(f"总时间平均: {profiling_stats['total_time_mean']:.4f}秒")
 
 # 重置统计（如果需要）
 extractor.reset_profiling_stats()
@@ -135,8 +157,7 @@ python train_confidence_mlp.py \
     --data_path ../data/run_nq_6/run_nq_train_6/artifacts_with_metrics.jsonl \
     --stats_batch_size 4 \
     --batch_size 2 \
-    --num_epochs 1 \
-    --max_new_tokens 64
+    --num_epochs 1
 ```
 
 ## 配置参数
@@ -148,7 +169,6 @@ python train_confidence_mlp.py \
 - `stats_batch_size`: Epoch 0阶段批处理大小（默认: 32）
 - `num_epochs`: 训练轮数（默认: 10）
 - `lambda_consistency`: 一致性损失权重（默认: 0.1）
-- `max_new_tokens`: 最大生成token数（默认: 512）
 
 ### 路径配置
 
@@ -171,8 +191,9 @@ python train_confidence_mlp.py \
 
 1. **模型路径**: 默认使用`/root/models/Qwen3-4B-Instruct`，如需修改请编辑`config.py`
 2. **GPU内存**: 根据GPU内存调整`stats_batch_size`和`batch_size`
-3. **Normalization**: 当前总是重新计算，不加载已有统计量（实验阶段）
-4. **数据类型**: Hidden states会自动从float16转换为float32以匹配MLP
+3. **数据要求**: 数据中必须包含`greedy_answer`字段，训练时直接使用，不生成
+4. **Normalization**: 当前总是重新计算，不加载已有统计量（实验阶段）
+5. **数据类型**: Hidden states会自动从float16转换为float32以匹配MLP
 
 ## 模块依赖关系
 
@@ -180,7 +201,7 @@ python train_confidence_mlp.py \
 train_confidence_mlp.py
 ├── config.py
 ├── data_loader.py
-│   └── reference/prompt.py (外部依赖)
+│   └── prompt.py
 ├── frozen_backbone.py
 ├── mlp_model.py
 └── utils/

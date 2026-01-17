@@ -118,6 +118,7 @@ def collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, List[Any]]:
     """
     return {
         'prompt': [item['prompt'] for item in batch],
+        'full_sequence': [item['full_sequence'] for item in batch],
         'y_correct': [item['y_correct'] for item in batch],
         'agreement_rate': [item['agreement_rate'] for item in batch],
         'entropy': [item['entropy'] for item in batch],
@@ -160,12 +161,16 @@ def epoch_0_statistics(
         end_idx = min(i + batch_size, num_samples)
         batch_indices = range(i, end_idx)
         
-        # 收集当前批次的prompts
+        # 收集当前批次的完整序列和prompts
+        batch_full_sequences = [train_dataset[j]['full_sequence'] for j in batch_indices]
         batch_prompts = [train_dataset[j]['prompt'] for j in batch_indices]
         
-        # 批量提取hidden states（使用forward方法，更快）
+        # 批量提取hidden states（使用forward方法，直接forward完整序列）
         with torch.no_grad():
-            hidden_batch = extractor.extract_hidden_states_with_forward(batch_prompts)
+            hidden_batch = extractor.extract_hidden_states_with_forward(
+                full_sequences=batch_full_sequences,
+                prompts=batch_prompts
+            )
             # 将batch结果移到CPU并添加到列表
             hidden_batch_cpu = hidden_batch.cpu()  # [batch_size, hidden_dim]
             # 逐个添加到列表（保持与原始实现兼容）
@@ -254,6 +259,7 @@ def train_epoch(
     pbar = tqdm(train_loader, desc=f"Epoch {epoch}")
     
     for batch_idx, batch in enumerate(pbar):
+        full_sequences = batch['full_sequence']
         prompts = batch['prompt']
         y_correct = torch.tensor(batch['y_correct'], dtype=torch.float32).to(config.DEVICE)
         
@@ -263,9 +269,12 @@ def train_epoch(
         first_second_diff = torch.tensor(batch['first_second_difference'], dtype=torch.float32).to(config.DEVICE)
         consistency_metrics = torch.stack([agreement_rate, entropy, first_second_diff], dim=1)  # [batch, 3]
         
-        # 提取hidden states（使用forward方法，更快）
+        # 提取hidden states（使用forward方法，直接forward完整序列）
         with torch.no_grad():
-            hidden = extractor.extract_hidden_states_with_forward(prompts)
+            hidden = extractor.extract_hidden_states_with_forward(
+                full_sequences=full_sequences,
+                prompts=prompts
+            )
         
         # Normalize
         hidden_normalized = normalization_stats.normalize(hidden)

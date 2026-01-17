@@ -109,7 +109,8 @@ class NQDataset(Dataset):
 
         Returns:
             包含以下字段的字典:
-                - prompt: 格式化后的prompt字符串
+                - prompt: 格式化后的prompt字符串（question部分）
+                - full_sequence: 完整序列（question + greedy_answer）
                 - y_correct: 正确答案标签 (0/1)
                 - agreement_rate: 一致性指标
                 - entropy: 熵值
@@ -118,15 +119,24 @@ class NQDataset(Dataset):
         """
         item = self.data[idx]
         
-        # 使用format_prompt构建prompt
+        # 使用format_prompt构建prompt（question部分）
         prompt = format_prompt(
             question=item['question'],
             tokenizer=self.tokenizer,
             dataset_name=self.dataset_name
         )
         
+        # 构建完整序列（question + greedy_answer）
+        greedy_answer = item.get('greedy_answer', '')
+        if greedy_answer:
+            full_sequence = prompt + greedy_answer
+        else:
+            # 如果没有greedy_answer，使用prompt作为完整序列（但这种情况不应该发生）
+            full_sequence = prompt
+        
         return {
             'prompt': prompt,
+            'full_sequence': full_sequence,
             'y_correct': float(item['y_correct']),
             'agreement_rate': float(item['agreement_rate']),
             'entropy': float(item['entropy']),
